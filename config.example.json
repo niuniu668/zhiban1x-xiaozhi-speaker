@@ -1,0 +1,12 @@
+{
+  "navidrome_base_url": "http://192.0.2.10:4533/music",
+  "navidrome_user": "your-navidrome-user",
+  "navidrome_password": "your-navidrome-password",
+  "control_host": "127.0.0.1",
+  "control_port": 18082,
+  "media_host": "192.0.2.11",
+  "media_port": 18081,
+  "robot_source_ip": "192.0.2.20",
+  "ssh_host": "your-ssh-host-alias",
+  "adb_path": "/path/to/adb"
+}
