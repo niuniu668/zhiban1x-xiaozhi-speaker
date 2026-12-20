@@ -11,6 +11,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Avoid opening a console window when launched from a GUI parent on Windows.
+_NO_WIN = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if sys.platform == "win32"
+    else {}
+)
+
 CONFIG_PATH = Path(
     os.environ.get("ZHI_BAN_CONFIG")
     or str(Path.home() / ".zhiban-speaker" / "config.json")
@@ -36,7 +43,7 @@ def main() -> None:
         cfg["ssh_host"],
         remote,
     ]
-    done = subprocess.run(argv, capture_output=True, timeout=30)
+    done = subprocess.run(argv, capture_output=True, timeout=30, **_NO_WIN)
     raw = done.stdout.decode("utf-8", "replace")
     sections: dict[str, str] = {}
     current = "other"

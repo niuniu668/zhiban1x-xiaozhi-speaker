@@ -7,6 +7,11 @@ uploads/
 server.pid
 *.log
 
+# Local compiled agent binary
+agent/sair_agent
+agent/sair_agent.conf
+agent/sair_agent.key
+
 # Python
 __pycache__/
 *.py[cod]

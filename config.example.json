@@ -8,5 +8,6 @@
   "media_port": 18081,
   "robot_source_ip": "192.0.2.20",
   "ssh_host": "your-ssh-host-alias",
-  "adb_path": "/path/to/adb"
+  "adb_path": "/path/to/adb",
+  "agent_key": "0000000000000000000000000000000000000000000000000000000000000000"
 }

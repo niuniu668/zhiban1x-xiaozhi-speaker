@@ -1,0 +1,4 @@
+host=192.0.2.11
+port=18081
+path=/agent/poll
+keyfile=/var/upgrade/sair_agent.key

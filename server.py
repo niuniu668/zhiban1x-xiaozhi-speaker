@@ -9,6 +9,7 @@ Navidrome 凭据从用户目录下的受限配置文件读取，不进入网页�
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -29,6 +30,14 @@ from typing import Any
 
 import wasapi_loopback
 
+# pythonw has no console. On Windows, console-subsystem children (ssh, ffmpeg)
+# would otherwise receive a new visible console window for every call.
+_NO_WIN = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if sys.platform == "win32"
+    else {}
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 LOG_DIR = BASE_DIR / "logs"
@@ -43,6 +52,11 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MEDIA_TTL_SECONDS = 3600
 UPLOAD_TTL_SECONDS = 7200
 LIVE_BITRATE = "160k"
+AGENT_ONLINE_SECONDS = 35.0
+AGENT_PENDING_TTL = 10.0
+AGENT_ACK_TIMEOUT = 8.0
+AGENT_HOLD_SECONDS = 22.0
+AGENT_NONCE_TTL = 60.0
 ALLOWED_AUDIO_EXT = {"mp3", "wav"}
 TRANSCODE_EXT = {"flac", "m4a", "aac", "ogg", "opus", "flv"}
 SONG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -55,6 +69,16 @@ _MEDIA: dict[str, dict[str, Any]] = {}
 _LAST_COMMAND: dict[str, Any] = {"cmd": None, "time": None, "ok": None}
 _LIVE_LOCK = threading.Lock()
 _LIVE_SESSION: "LiveSession | None" = None
+_AGENT_CV = threading.Condition(threading.Lock())
+_AGENT_KEY: bytes = b""
+_AGENT_STATE: dict[str, Any] = {
+    "last_seen": 0.0,
+    "last_poll_accepted": 0.0,
+    "next_cmd_id": 1,
+    "pending": None,
+    "nonces": {},
+    "stats": {"polls": 0, "acks": 0, "via_agent": 0, "via_adb": 0, "rejected": 0},
+}
 
 CFG: dict[str, Any] = {}
 
@@ -128,6 +152,138 @@ def load_config() -> dict[str, Any]:
 
 CFG = load_config()
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def load_agent_key() -> bytes:
+    raw = str(CFG.get("agent_key") or "").strip()
+    if not raw:
+        log("警告：未配置 agent_key，校园网 agent 通道不可用")
+        return b""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+        log("警告：agent_key 格式无效，校园网 agent 通道不可用")
+        return b""
+    return bytes.fromhex(raw)
+
+
+_AGENT_KEY = load_agent_key()
+
+
+def agent_sign(message: str) -> str:
+    return hmac.new(_AGENT_KEY, message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def agent_ct_equal(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def agent_parse_fields(body: bytes) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in body.decode("utf-8", "replace").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def agent_verify_request(fields: dict[str, str]) -> tuple[str, int, int] | None:
+    nonce = fields.get("nonce", "")
+    last_id = fields.get("last_id", "")
+    ack = fields.get("ack", "")
+    sig = fields.get("sig", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        return None
+    if not re.fullmatch(r"\d{1,20}", last_id) or not re.fullmatch(r"\d{1,20}", ack):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", sig):
+        return None
+    expected = agent_sign(f"poll|v1|{nonce}|{last_id}|{ack}")
+    if not agent_ct_equal(sig, expected):
+        return None
+    return nonce, int(last_id), int(ack)
+
+
+def agent_status() -> dict[str, Any]:
+    with _AGENT_CV:
+        last = float(_AGENT_STATE["last_seen"])
+        pending = _AGENT_STATE["pending"]
+        return {
+            "ok": True,
+            "online": bool(_AGENT_KEY) and (time.time() - last <= AGENT_ONLINE_SECONDS),
+            "last_seen_seconds": round(time.time() - last, 1) if last else None,
+            "pending_cmdid": pending["id"] if pending else None,
+            "stats": dict(_AGENT_STATE["stats"]),
+        }
+
+
+def agent_build_response(body: bytes) -> tuple[int, bytes]:
+    """校验请求、长轮询等待命令，返回 HTTP 状态与响应体。"""
+    if not _AGENT_KEY:
+        return 503, b"agent disabled\n"
+    fields = agent_parse_fields(body)
+    verified = agent_verify_request(fields)
+    if verified is None:
+        with _AGENT_CV:
+            _AGENT_STATE["stats"]["rejected"] += 1
+        return 400, b"bad signature\n"
+    nonce, last_id, ack = verified
+    now = time.time()
+    with _AGENT_CV:
+        nonces = _AGENT_STATE["nonces"]
+        stale = [k for k, ts in nonces.items() if now - ts > AGENT_NONCE_TTL]
+        for k in stale:
+            nonces.pop(k, None)
+        if nonce in nonces:
+            _AGENT_STATE["stats"]["rejected"] += 1
+            return 400, b"nonce replay\n"
+        if now - float(_AGENT_STATE["last_poll_accepted"]) < 0.3:
+            _AGENT_STATE["stats"]["rejected"] += 1
+            return 429, b"too fast\n"
+        nonces[nonce] = now
+        _AGENT_STATE["last_poll_accepted"] = now
+        _AGENT_STATE["last_seen"] = now
+        _AGENT_STATE["stats"]["polls"] += 1
+        # 重启后保留命令号单调递增，避免 agent 的 last_id 高于服务端序号
+        if last_id >= int(_AGENT_STATE["next_cmd_id"]):
+            _AGENT_STATE["next_cmd_id"] = last_id + 1
+        pending = _AGENT_STATE["pending"]
+        if pending and ack >= int(pending["id"]):
+            pending["acked"] = True
+            _AGENT_STATE["stats"]["acks"] += 1
+            _AGENT_CV.notify_all()
+
+        deadline = now + AGENT_HOLD_SECONDS
+        chosen: dict[str, Any] | None = None
+        while True:
+            pending = _AGENT_STATE["pending"]
+            if pending:
+                if now > float(pending["created"]) + AGENT_PENDING_TTL:
+                    _AGENT_STATE["pending"] = None
+                    _AGENT_CV.notify_all()
+                elif pending.get("acked"):
+                    if now - float(pending["created"]) > 2.0:
+                        _AGENT_STATE["pending"] = None
+                        _AGENT_CV.notify_all()
+                elif int(pending["id"]) > last_id:
+                    chosen = pending
+                    break
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            _AGENT_CV.wait(timeout=min(0.5, remaining))
+            now = time.time()
+
+    if chosen:
+        cmdid = int(chosen["id"])
+        cmd = str(chosen["cmd"])
+        url = str(chosen["url"]) if cmd == "play" else ""
+        log(f"agent 长轮询取得命令 cmdid={cmdid} cmd={cmd}")
+    else:
+        cmdid, cmd, url = 0, "none", ""
+    sig = agent_sign(f"resp|v1|{nonce}|{cmdid}|{cmd}|{url}")
+    body_out = (
+        f"nonce={nonce}\ncmdid={cmdid}\ncmd={cmd}\nurl={url}\nsig={sig}\n"
+    ).encode("utf-8")
+    return 200, body_out
 
 
 def subsonic_url(endpoint: str, params: dict[str, Any], json_format: bool = True) -> str:
@@ -254,8 +410,8 @@ def unregister_media(token: str) -> None:
         _MEDIA.pop(token, None)
 
 
-def send_robot_command(payload: dict[str, Any]) -> bool:
-    """通过固定白名单向机器人下发 play_url / stop_media。"""
+def _send_robot_command_adb(payload: dict[str, Any]) -> bool:
+    """旧通道：ssh <ssh_host> → 固定 adb shell → 原子写命令文件。"""
     cmd = payload.get("cmd")
     if cmd == "play_url":
         url = str(payload.get("url") or "")
@@ -301,6 +457,7 @@ def send_robot_command(payload: dict[str, Any]) -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **_NO_WIN,
         )
     except Exception as exc:
         log(f"机器人命令下发失败: {redact(exc)}")
@@ -311,9 +468,69 @@ def send_robot_command(payload: dict[str, Any]) -> bool:
         log(f"机器人命令返回失败 rc={completed.returncode} stderr={redact(stderr)}")
         raise RuntimeError("机器人命令下发失败")
     ok = "SENT:" in stdout
-    log(f"机器人命令 {cmd} 下发{'成功' if ok else '未确认'}")
+    log(f"机器人命令 {cmd} 经 ADB 下发{'成功' if ok else '未确认'}")
+    with _AGENT_CV:
+        _AGENT_STATE["stats"]["via_adb"] += 1
     _LAST_COMMAND.update({"cmd": cmd, "time": time.time(), "ok": ok})
     return ok
+
+
+def send_robot_command(payload: dict[str, Any]) -> bool:
+    """优先走校园网 agent；agent 离线才回退 ADB。"""
+    cmd = str(payload.get("cmd") or "")
+    if cmd not in ("play_url", "stop_media"):
+        raise ValueError("不支持的机器人命令")
+    url = str(payload.get("url") or "") if cmd == "play_url" else ""
+    if cmd == "play_url":
+        pattern = (
+            r"^live://http://"
+            + re.escape(str(CFG["media_host"]))
+            + r":"
+            + str(CFG["media_port"])
+            + r"/s/[0-9a-f]{32}\.(mp3|wav)$"
+        )
+        if not re.fullmatch(pattern, url):
+            raise ValueError("媒体地址不符合白名单")
+
+    with _AGENT_CV:
+        online = bool(_AGENT_KEY) and (
+            time.time() - float(_AGENT_STATE["last_seen"]) <= AGENT_ONLINE_SECONDS
+        )
+    if not online:
+        with _AGENT_CV:
+            _AGENT_STATE["pending"] = None
+            _AGENT_CV.notify_all()
+        return _send_robot_command_adb(payload)
+
+    agent_cmd = "play" if cmd == "play_url" else "stop"
+    with _AGENT_CV:
+        cmd_id = int(_AGENT_STATE["next_cmd_id"])
+        _AGENT_STATE["next_cmd_id"] = cmd_id + 1
+        _AGENT_STATE["pending"] = {
+            "id": cmd_id,
+            "cmd": agent_cmd,
+            "url": url,
+            "created": time.time(),
+            "acked": False,
+        }
+        _AGENT_CV.notify_all()
+        deadline = time.time() + AGENT_ACK_TIMEOUT
+        pending = _AGENT_STATE["pending"]
+        while (
+            pending
+            and pending["id"] == cmd_id
+            and not pending["acked"]
+            and time.time() < deadline
+        ):
+            _AGENT_CV.wait(timeout=min(0.25, max(0.01, deadline - time.time())))
+            pending = _AGENT_STATE["pending"]
+        acked = bool(pending and pending["id"] == cmd_id and pending["acked"])
+        if acked:
+            _AGENT_STATE["pending"] = None
+        _AGENT_STATE["stats"]["via_agent"] += 1
+    log(f"机器人命令 {cmd} 经校园网 agent 下发，cmdid={cmd_id}，ack={'成功' if acked else '超时'}")
+    _LAST_COMMAND.update({"cmd": cmd, "time": time.time(), "ok": acked})
+    return acked
 
 
 class LiveSession:
@@ -389,6 +606,7 @@ class LiveSession:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+                **_NO_WIN,
             )
             self.stderr_thread = threading.Thread(
                 target=self._read_stderr, name="live-stderr", daemon=True
@@ -689,6 +907,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                         "media_port": CFG["media_port"],
                         "robot_source_ip": CFG["robot_source_ip"],
                         "last_command": _LAST_COMMAND["cmd"],
+                        "agent": agent_status(),
                     }
                 )
                 return
@@ -971,6 +1190,35 @@ class MediaHandler(BaseHTTPRequestHandler):
             self._serve_live(session)
         else:
             self._deny(404, "Not Found")
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/agent/poll":
+            self._deny(404, "Not Found")
+            return
+        if self.client_address[0] != CFG["robot_source_ip"]:
+            log(f"agent poll 非机器人来源拒绝 source={self.client_address[0]}")
+            self._deny(403, "Forbidden")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 1024:
+            self._deny(400, "Bad Request")
+            return
+        body = self.rfile.read(length)
+        status, response = agent_build_response(body)
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(response)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(response)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _serve_file(self, file_path: str, ext: str) -> None:
         try:
